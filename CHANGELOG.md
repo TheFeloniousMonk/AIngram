@@ -3,7 +3,7 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
-## Unreleased
+## 2.4.0 (2026-12-09)
 
 - Time strengthens nearby links: linked entries written close together pull
   harder, up to +50% on the same day, halving every 3 days apart. Time alone
