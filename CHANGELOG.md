@@ -3,6 +3,14 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
+## Unreleased
+
+- Nearer is richer: recall by query also returns `nearby`, up to 3 entries
+  linked to the strongest hits by refs, by subject, or by shared keywords
+  (rare keywords count more), even when they don't contain the query's words.
+  Each says which hit it is near and how. Hits are unchanged, and being listed
+  never slows an entry's fading.
+
 ## 2.2.0 (2026-12-09)
 
 - Search finds partial matches: an entry no longer has to contain every word of

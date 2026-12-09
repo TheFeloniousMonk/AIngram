@@ -473,7 +473,156 @@ def recall(conn, policy: Policy, voice: str, *, subject: str | None = None, quer
         # bm25() is lower-is-better and negative for matches; -rank is the relevance.
         scored.sort(key=lambda sr: -sr[1]["rank"] * sr[0], reverse=True)
     hits = [_hit(r, faded=sal < policy.fade_below) for sal, r in scored[:limit]]
-    return {"mode": mode, "hits": hits, "head": head(conn)}
+    out = {"mode": mode, "hits": hits}
+    if mode == "query":
+        filters = (f"{live} AND e.kind = ?" if kind is not None else live,
+                   (*reserved, kind) if kind is not None else reserved)
+        out["nearby"] = _nearby(conn, policy, voice, [r for _, r in scored[:limit]], cols, filters, now)
+    out["head"] = head(conn)
+    return out
+
+
+# ---------------------------------------------------------------- nearby
+# Nearer is richer: alongside query hits, recall lists a few entries linked to the
+# strongest hits, by refs, by subject, or by shared keywords, even if they don't
+# contain the query's words. Computed at read time; nothing is stored, and being
+# listed never reinforces anything (only deliberate use does).
+
+NEAR_SEEDS = 5          # at most this many hits pull neighbours in
+NEAR_SEED_MIN = 0.5     # and only hits at least this relevant, relative to the best
+NEAR_DECAY = 0.5        # pull lost per step along refs or the subject tree
+NEAR_MAX_DISTANCE = 4   # refs 1, same subject 2, parent or child 3, siblings 4
+NEAR_BONUS = 0.1        # per further seed an entry is near, as a share of its strongest pull
+NEAR_BONUS_MAX = 3      # seeds counted for the bonus
+KEYWORD_PULL = 0.5      # a full keyword link pulls like a shared subject
+NEARBY_MAX = 3          # entries listed
+NEAR_PER_SEED = 50      # neighbours considered per seed, most salient first
+NEAR_FETCH = 500        # rows read per kind of link, all seeds together
+
+
+def _segments(subject: str) -> list[str]:
+    return subject.split("/")
+
+
+def _tree_distance(a: str, b: str) -> int | None:
+    """Steps along the subject tree as nearby distance: same subject 2, parent or
+    child 3, siblings 4. Different top-level subjects are never near."""
+    sa, sb = _segments(a), _segments(b)
+    common = 0
+    for x, y in zip(sa, sb):
+        if x != y:
+            break
+        common += 1
+    if common == 0:
+        return None
+    d = 2 + (len(sa) - common) + (len(sb) - common)
+    return d if d <= NEAR_MAX_DISTANCE else None
+
+
+def _tree_eligible(row) -> bool:
+    """Breadcrumbs are filed by date and one-level subjects say too little, so
+    neither is near anything through the tree (refs and keywords still count)."""
+    return row["kind"] != "breadcrumb" and "/" in row["subject"]
+
+
+def _keywords(row) -> set[str]:
+    """The brain's own keywords, compared without case. Machine keywords (with a
+    colon, like the import's dated: and migrated-from:) never link anything."""
+    return {k.lower() for k in json.loads(row["keywords"] or "[]") if ":" not in k}
+
+
+def _nearby(conn, policy: Policy, voice: str, hit_rows, cols: str, filters, now: datetime) -> list[dict]:
+    if not hit_rows:
+        return []
+    best = max(-r["rank"] for r in hit_rows)
+    if best <= 0:
+        return []
+    seeds = [(r, -r["rank"] / best) for r in hit_rows[:NEAR_SEEDS] if -r["rank"] >= NEAR_SEED_MIN * best]
+    excluded = {r["id"] for r in hit_rows}
+    live, live_args = filters
+    base = f"SELECT {cols} FROM entries e LEFT JOIN salience s ON s.entry_id = e.id {DATES_JOIN} WHERE "
+
+    def fetch(cond: str, args) -> list:
+        return conn.execute(f"{base}({cond}) AND {live} LIMIT {NEAR_FETCH}", (*args, *live_args)).fetchall()
+
+    # Rarity of each seed keyword: 1 / log2(1 + live entries carrying it).
+    seed_words = set().union(*(_keywords(r) for r, _ in seeds))
+    rarity = {}
+    if seed_words:
+        marks = ",".join("?" * len(seed_words))
+        for word, n in conn.execute(
+                f"SELECT lower(k.value), COUNT(DISTINCT e.id) FROM entries e, json_each(e.keywords) k "
+                f"WHERE {LIVE.format(t='e')} AND lower(k.value) IN ({marks}) GROUP BY lower(k.value)",
+                tuple(seed_words)):
+            rarity[word] = 1 / math.log2(1 + n)
+
+    # Gather every candidate once, one query per kind of link for all seeds together,
+    # so the cost doesn't grow with the number of seeds.
+    found: dict[str, object] = {}
+    n = len(seeds)
+    cites_all = sorted(set().union(*(json.loads(s["refs"] or "[]") for s, _ in seeds)))
+    if cites_all:
+        found.update((r["id"], r) for r in fetch(f"e.id IN ({','.join('?' * len(cites_all))})", cites_all))
+    found.update((r["id"], r) for r in fetch(" OR ".join(["e.refs LIKE ?"] * n),
+                                             [f'%"{s["id"]}"%' for s, _ in seeds]))
+    branches = []
+    for s, _ in seeds:
+        if _tree_eligible(s):
+            # Within two steps: the parent's branch (siblings, children, grandchildren), or the grandparent.
+            segs = _segments(s["subject"])
+            parent, grand = "/".join(segs[:-1]), "/".join(segs[:-2])
+            branches.append((parent, len(parent) + 1, parent + "/", grand))
+    if branches:
+        found.update((r["id"], r) for r in fetch(
+            " OR ".join(["e.subject = ? OR substr(e.subject, 1, ?) = ? OR e.subject = ?"] * len(branches)),
+            [a for b in branches for a in b]))
+    if seed_words:
+        found.update((r["id"], r) for r in fetch(
+            f"EXISTS (SELECT 1 FROM json_each(e.keywords) k WHERE lower(k.value) IN "
+            f"({','.join('?' * len(seed_words))}))", tuple(seed_words)))
+    pool = [r for i, r in found.items() if i not in excluded and policy.check_read(voice, r["subject"])]
+    pool.sort(key=lambda r: salience_of(r["s_last"], r["s_hl"], now), reverse=True)
+
+    pulls: dict[str, list] = {}  # entry id -> [(pull, seed, link)], one per seed
+    rows: dict[str, object] = {}
+    for seed, strength in seeds:
+        cites = json.loads(seed["refs"] or "[]")
+        words = _keywords(seed)
+        considered = 0
+        for r in pool:
+            if considered >= NEAR_PER_SEED:
+                break
+            links = []
+            if r["id"] in cites or seed["id"] in json.loads(r["refs"] or "[]"):
+                links.append((strength, {"via": "refs", "distance": 1}))
+            if _tree_eligible(seed) and _tree_eligible(r):
+                d = _tree_distance(seed["subject"], r["subject"])
+                if d is not None:
+                    links.append((strength * NEAR_DECAY ** (d - 1), {"via": "subject", "distance": d}))
+            shared = sorted(words & _keywords(r))
+            if shared:
+                link = min(1.0, sum(rarity.get(w, 0.0) for w in shared))
+                links.append((strength * KEYWORD_PULL * link, {"via": "keywords", "shared": shared}))
+            if links:
+                considered += 1
+                pull, link = max(links, key=lambda pl: pl[0])
+                pulls.setdefault(r["id"], []).append((pull, seed, link))
+                rows[r["id"]] = r
+
+    ranked = []
+    for entry_id, entry_pulls in pulls.items():
+        pull, seed, link = max(entry_pulls, key=lambda p: p[0])
+        nearness = pull * (1 + NEAR_BONUS * min(len(entry_pulls) - 1, NEAR_BONUS_MAX))
+        r = rows[entry_id]
+        sal = salience_of(r["s_last"], r["s_hl"], now)
+        ranked.append((nearness * sal, sal, r, seed, link))
+    ranked.sort(key=lambda x: (x[0], x[2]["seq"]), reverse=True)
+    out = []
+    for _, sal, r, seed, link in ranked[:NEARBY_MAX]:
+        item = _hit(r, faded=sal < policy.fade_below)
+        item.update(near=short(seed["id"]), **link)
+        out.append(item)
+    return out
 
 
 # ---------------------------------------------------------------- boot

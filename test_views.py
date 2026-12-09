@@ -176,3 +176,160 @@ class Budget(Views):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Nearby(Views):
+    """Nearer is richer: recall by query lists entries linked to the strongest hits."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(6):  # unrelated entries, so word and keyword rarity mean something
+            self.write(subject=f"filler/f{i}", excerpt=f"unrelated note {i}", body="nothing to see",
+                       keywords=[f"filler{i}"])
+
+    def recall(self, query, voice="brain", policy=None, **kw):
+        return svc.recall(self.conn, policy or self.policy, voice, query=query, now=NOW, **kw)
+
+    def nearby(self, query, **kw):
+        return {n["id"]: n for n in self.recall(query, **kw)["nearby"]}
+
+    def test_refs_bring_a_linked_entry_without_the_words(self):
+        hit = self.write(subject="meadow/rme", excerpt="relay economics settled")
+        linked = self.write(subject="other/x", excerpt="the fee schedule", refs=[hit])
+        near = self.nearby("relay economics")
+        self.assertEqual(near[linked[:12]]["via"], "refs")
+        self.assertEqual(near[linked[:12]]["near"], hit[:12])
+        self.assertEqual(near[linked[:12]]["distance"], 1)
+
+    def test_same_subject_is_near_and_refs_outrank_it(self):
+        hit = self.write(subject="meadow/rme", excerpt="relay economics settled")
+        sibling = self.write(subject="meadow/rme", excerpt="a different point")
+        linked = self.write(subject="other/x", excerpt="the fee schedule", refs=[hit])
+        out = self.recall("relay economics")["nearby"]
+        self.assertEqual([n["id"] for n in out[:2]], [linked[:12], sibling[:12]])
+        self.assertEqual((out[1]["via"], out[1]["distance"]), ("subject", 2))
+
+    def test_tree_distance(self):
+        self.assertEqual(svc._tree_distance("a/b", "a/b"), 2)
+        self.assertEqual(svc._tree_distance("a/b", "a/b/c"), 3)
+        self.assertEqual(svc._tree_distance("a/b", "a/c"), 4)
+        self.assertIsNone(svc._tree_distance("a/b/c", "a/d"))
+        self.assertIsNone(svc._tree_distance("a/b", "z/b"))
+
+    def test_breadcrumbs_and_one_level_subjects_are_not_near_by_subject(self):
+        hit = self.write(subject="log/day", kind="breadcrumb", excerpt="relay economics settled")
+        self.write(subject="log/day", kind="breadcrumb", excerpt="another day")
+        flat_hit = self.write(subject="misc", excerpt="lantern repair notes")
+        self.write(subject="misc", excerpt="something else")
+        self.assertEqual(self.nearby("relay economics"), {})
+        self.assertEqual(self.nearby("lantern repair"), {})
+        linked = self.write(subject="log/day", kind="breadcrumb", excerpt="later", refs=[hit])
+        self.assertEqual(self.nearby("relay economics")[linked[:12]]["via"], "refs")
+        self.assertTrue(flat_hit)
+
+    def test_different_top_level_is_not_near_by_subject(self):
+        self.write(subject="meadow/rme", excerpt="relay economics settled")
+        self.write(subject="molequle/rme", excerpt="a different point")
+        self.assertEqual(self.nearby("relay economics"), {})
+
+    def test_shared_keywords_cross_branches(self):
+        # Related entries in different top-level branches, with no refs between them.
+        friend = self.write(subject="people/ada", excerpt="lives up north, a long way off",
+                            keywords=["ada", "road trip", "dated:2026-10-14"])
+        ride = self.write(subject="hobbies/cycling", excerpt="practicing longer rides",
+                          keywords=["Road Trip", "ada", "dated:2026-10-14"])
+        hits = self.recall("north long way")
+        self.assertEqual(hits["hits"][0]["id"], friend[:12])
+        near = {n["id"]: n for n in hits["nearby"]}
+        self.assertEqual(near[ride[:12]]["via"], "keywords")
+        self.assertEqual(near[ride[:12]]["shared"], ["ada", "road trip"])  # no case, no machine keywords
+
+    def test_rare_keywords_pull_harder_than_common_ones(self):
+        hit = self.write(subject="a/x", excerpt="relay economics settled", keywords=["rare", "common"])
+        rare = self.write(subject="b/x", excerpt="one", keywords=["rare"])
+        common = self.write(subject="c/x", excerpt="two", keywords=["common"])
+        for i in range(10):
+            self.write(subject=f"d/x{i}", excerpt=f"other {i}", keywords=["common"])
+        out = self.recall("relay economics")["nearby"]
+        self.assertEqual(out[0]["id"], rare[:12])
+        self.assertTrue(hit and common)
+
+    def test_machine_keywords_link_nothing(self):
+        self.write(subject="a/x", excerpt="relay economics settled", keywords=["migrated-from:/x.md"])
+        self.write(subject="b/x", excerpt="one", keywords=["migrated-from:/x.md"])
+        self.assertEqual(self.nearby("relay economics"), {})
+
+    def test_breadcrumbs_can_be_near_by_keywords(self):
+        self.write(subject="a/x", excerpt="relay economics settled", keywords=["lisbon"])
+        crumb = self.write(subject="breadcrumbs", kind="breadcrumb", excerpt="morning pass",
+                           keywords=["lisbon"])
+        self.assertEqual(self.nearby("relay economics")[crumb[:12]]["via"], "keywords")
+
+    def test_weak_hits_pull_nothing(self):
+        self.write(subject="a/x", excerpt="relay economics settled tightly", keywords=["relay", "economics"])
+        weak = self.write(subject="b/x", excerpt="something about tightly", body="x")
+        near_weak = self.write(subject="c/x", excerpt="linked to the weak one", refs=[weak])
+        out = self.recall("relay economics tightly")
+        self.assertIn(weak[:12], [h["id"] for h in out["hits"]])
+        self.assertNotIn(near_weak[:12], [n["id"] for n in out["nearby"]])
+
+    def test_near_several_seeds_ranks_higher_but_capped(self):
+        a = self.write(subject="a/x", excerpt="lantern repair")
+        b = self.write(subject="b/x", excerpt="lantern repair")
+        both = self.write(subject="c/x", excerpt="one", refs=[a, b])
+        one = self.write(subject="d/x", excerpt="two", refs=[a])
+        out = self.recall("lantern repair")["nearby"]
+        self.assertEqual([n["id"] for n in out[:2]], [both[:12], one[:12]])
+
+    def test_at_most_three_never_repeating_hits(self):
+        hit = self.write(subject="a/x", excerpt="lantern repair")
+        also_hit = self.write(subject="b/x", excerpt="lantern repair too", refs=[hit])
+        for i in range(5):
+            self.write(subject=f"c/x{i}", excerpt=f"note {i}", refs=[hit])
+        out = self.recall("lantern repair")
+        self.assertEqual(len(out["nearby"]), 3)
+        self.assertNotIn(also_hit[:12], [n["id"] for n in out["nearby"]])
+
+    def test_code_never_gets_unreadable_entries_as_nearby(self):
+        text = (HERE / "policy.example.yaml").read_text(encoding="utf-8")
+        narrowed = text.replace('    # Narrow this to keep a leaked code key from reading the brain\'s private memory.\n'
+                                '    may_read_subjects: ["**"]', '    may_read_subjects: ["aingram/**"]')
+        self.assertNotEqual(text, narrowed)
+        policy = svc.parse_policy(narrowed.encode("utf-8"))
+        hit = self.write(subject="aingram/x", excerpt="lantern repair", keywords=["lamp"])
+        private = self.write(subject="people/ada", excerpt="private", keywords=["lamp"], refs=[hit])
+        out = self.recall("lantern repair", voice="code", policy=policy)
+        self.assertEqual([h["id"] for h in out["hits"]], [hit[:12]])
+        self.assertNotIn(private[:12], [n["id"] for n in out["nearby"]])
+
+    def test_redacted_and_superseded_are_never_nearby(self):
+        hit = self.write(subject="a/x", excerpt="lantern repair")
+        gone = self.write(subject="a/x", excerpt="forgotten", refs=[hit])
+        old = self.write(subject="a/x", excerpt="old version", refs=[hit])
+        new = self.write(subject="a/x", excerpt="new version", supersedes=old)
+        svc.redact(self.conn, self.policy, "k_brain", gone, "test")
+        ids = [n["id"] for n in self.recall("lantern repair")["nearby"]]
+        self.assertNotIn(gone[:12], ids)
+        self.assertNotIn(old[:12], ids)
+        self.assertIn(new[:12], ids)
+
+    def test_being_listed_never_reinforces(self):
+        hit = self.write(subject="a/x", excerpt="lantern repair")
+        linked = self.write(subject="b/x", excerpt="one", refs=[hit])
+        before = self.conn.execute("SELECT * FROM salience ORDER BY entry_id").fetchall()
+        self.assertIn(linked[:12], self.nearby("lantern repair"))
+        after = self.conn.execute("SELECT * FROM salience ORDER BY entry_id").fetchall()
+        self.assertEqual([tuple(r) for r in before], [tuple(r) for r in after])
+
+    def test_nearby_is_always_present_in_query_mode_only(self):
+        self.write(subject="a/x", excerpt="lantern repair")
+        self.assertEqual(self.recall("lantern repair")["nearby"], [])
+        self.assertNotIn("nearby", svc.recall(self.conn, self.policy, "brain", subject="a/x", now=NOW))
+
+    def test_nearby_entries_never_join_hits(self):
+        a = self.write(subject="a/x", excerpt="lantern repair notes")
+        b = self.write(subject="b/x", excerpt="lantern repair")
+        linked = self.write(subject="c/x", excerpt="one", refs=[a, b])
+        out = self.recall("lantern repair", limit=10)
+        self.assertEqual([h["id"] for h in out["hits"]], [b[:12], a[:12]])
+        self.assertEqual([n["id"] for n in out["nearby"]], [linked[:12]])
