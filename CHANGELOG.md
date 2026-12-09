@@ -3,6 +3,17 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
+## Unreleased
+
+- Time strengthens nearby links: linked entries written close together pull
+  harder, up to +50% on the same day, halving every 3 days apart. Time alone
+  never links anything. Nearby entries report `days_apart`.
+- write suggests connections: when a new entry shares rare keywords with recent
+  entries under other subjects that it doesn't cite, the result lists up to 3
+  as `related`, with a hint to write the connection with refs if there is one.
+- The write and recall descriptions encourage reusing keywords and writing
+  connections down with refs.
+
 ## 2.3.0 (2026-12-09)
 
 - Nearer is richer: recall by query also returns `nearby`, up to 3 entries

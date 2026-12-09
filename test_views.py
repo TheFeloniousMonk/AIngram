@@ -333,3 +333,103 @@ class Nearby(Views):
         out = self.recall("lantern repair", limit=10)
         self.assertEqual([h["id"] for h in out["hits"]], [b[:12], a[:12]])
         self.assertEqual([n["id"] for n in out["nearby"]], [linked[:12]])
+
+
+class TimeProximity(Nearby):
+    """Linked entries written close together pull harder; time alone links nothing."""
+
+    def test_written_close_together_outranks_fresher(self):
+        seed = self.write(subject="a/x", excerpt="lantern repair", when=NOW - 15 * DAY)
+        same_day = self.write(subject="b/x", excerpt="one", refs=[seed], when=NOW - 15 * DAY)
+        later = self.write(subject="c/x", excerpt="two", refs=[seed], when=NOW)
+        # The later entry is fresher (higher salience); being written the same day as the hit wins.
+        out = self.recall("lantern repair")["nearby"]
+        self.assertEqual([n["id"] for n in out], [same_day[:12], later[:12]])
+        self.assertEqual((out[0]["days_apart"], out[1]["days_apart"]), (0, 15))
+
+    def test_time_alone_links_nothing(self):
+        self.write(subject="a/x", excerpt="lantern repair")
+        self.write(subject="b/x", excerpt="written the same minute, unrelated")
+        self.assertEqual(self.recall("lantern repair")["nearby"], [])
+
+    def test_imported_entries_use_their_original_date(self):
+        imported = {"ts": "2026-11-02T00:00:00.000000Z", "dated": "2026-10-14"}
+        native = {"ts": "2026-10-15T09:00:00.000000Z", "dated": None}
+        self.assertEqual(svc._days_apart(imported, native), 1)
+        self.assertAlmostEqual(svc._time_factor(imported, imported), 1 + svc.TIME_BOOST)
+
+
+class Related(Views):
+    """write points out recent entries elsewhere sharing rare keywords it doesn't cite."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(6):
+            self.write(subject=f"filler/f{i}", excerpt=f"unrelated {i}", keywords=["common", f"filler{i}"])
+
+    def written(self, **kw):
+        kw.setdefault("kind", "fact")
+        kw.setdefault("body", "the memory")
+        when = kw.pop("when", NOW)
+        return svc.write(self.conn, self.policy, kw.pop("key", "k_brain"), now=when, **kw)
+
+    def test_recent_entry_sharing_a_rare_keyword_is_suggested(self):
+        trip = self.write(subject="people/ada", excerpt="lives up north", keywords=["ada", "road trip"],
+                          when=NOW - 2 * DAY)
+        out = self.written(subject="hobbies/cycling", excerpt="longer rides", keywords=["Road Trip", "dated:x"])
+        self.assertEqual([(r["id"], r["shared"], r["days_apart"]) for r in out["related"]],
+                         [(trip[:12], ["road trip"], 2)])
+        self.assertEqual(out["related_hint"], svc.RELATED_HINT)
+
+    def test_nothing_to_suggest_leaves_no_trace(self):
+        out = self.written(subject="hobbies/cycling", excerpt="longer rides", keywords=["unique"])
+        self.assertNotIn("related", out)
+        self.assertNotIn("related_hint", out)
+
+    # Each case below shares one keyword with exactly one other entry: rare enough to be
+    # suggested, so only the rule being tested keeps it out.
+    def test_rare_enough_control(self):
+        self.write(subject="people/ada", excerpt="a", keywords=["lisbon"])
+        self.assertIn("related", self.written(subject="hobbies/cycling", excerpt="b", keywords=["lisbon"]))
+
+    def test_cited_entries_are_not_suggested(self):
+        cited = self.write(subject="people/ada", excerpt="cited", keywords=["lisbon"])
+        self.assertNotIn("related", self.written(subject="hobbies/cycling", excerpt="b", keywords=["lisbon"],
+                                                 refs=[cited]))
+
+    def test_same_subject_is_not_suggested(self):
+        self.write(subject="hobbies/cycling", excerpt="same subject", keywords=["lisbon"])
+        self.assertNotIn("related", self.written(subject="hobbies/cycling", excerpt="b", keywords=["lisbon"]))
+
+    def test_older_than_two_weeks_is_not_suggested(self):
+        self.write(subject="people/ada", excerpt="too old", keywords=["lisbon"], when=NOW - 20 * DAY)
+        self.assertNotIn("related", self.written(subject="hobbies/cycling", excerpt="b", keywords=["lisbon"]))
+
+    def test_common_keywords_are_not_suggested(self):
+        self.write(subject="people/ada", excerpt="only common", keywords=["common"])
+        self.assertNotIn("related", self.written(subject="hobbies/cycling", excerpt="b", keywords=["common"]))
+
+    def test_machine_keywords_suggest_nothing(self):
+        self.write(subject="people/ada", excerpt="imported", keywords=["migrated-from:/a.md"])
+        out = self.written(subject="hobbies/cycling", excerpt="imported too", keywords=["migrated-from:/a.md"])
+        self.assertNotIn("related", out)
+
+    def test_suggestions_respect_read_policy(self):
+        text = (HERE / "policy.example.yaml").read_text(encoding="utf-8")
+        policy = svc.parse_policy(text.replace(
+            '    # Narrow this to keep a leaked code key from reading the brain\'s private memory.\n'
+            '    may_read_subjects: ["**"]', '    may_read_subjects: ["aingram/**"]').encode("utf-8"))
+        self.write(subject="people/ada", excerpt="private", keywords=["lantern"])
+        out = svc.write(self.conn, policy, "k_code", subject="aingram/x", kind="decision", excerpt="fix",
+                        body="the fix", keywords=["lantern"], now=NOW)
+        self.assertNotIn("related", out)
+
+    def test_suggesting_never_reinforces(self):
+        self.write(subject="people/ada", excerpt="lives up north", keywords=["road trip"])
+        before = [tuple(r) for r in self.conn.execute("SELECT * FROM salience ORDER BY entry_id")]
+        out = self.written(subject="hobbies/cycling", excerpt="longer rides", keywords=["road trip"])
+        self.assertIn("related", out)
+        after = [tuple(r) for r in self.conn.execute("SELECT * FROM salience WHERE entry_id != "
+                                                     "(SELECT id FROM entries ORDER BY seq DESC LIMIT 1) "
+                                                     "ORDER BY entry_id")]
+        self.assertEqual(before, after)

@@ -11,6 +11,7 @@ Responses use SHORT_ID characters, which keeps boot and recall cheap.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import math
@@ -350,7 +351,51 @@ def write(conn, policy: Policy, key_id: str, *, subject: str, kind: str, excerpt
     out = {"id": short(result["id"]), "seq": result["seq"], "head": head(conn)}
     if core.nfc(body).strip() == core.nfc(excerpt).strip():
         out["note"] = BODY_IS_EXCERPT
+    related = _related(conn, policy, voice, result["id"])
+    if related:
+        out["related"] = related
+        out["related_hint"] = RELATED_HINT
     return out
+
+
+# Connections are the brain's to make: when a new entry shares rare keywords with
+# recent entries elsewhere that it doesn't cite, write says so, once, and the brain
+# decides whether to write the connection down.
+RELATED_HINT = ("These recent entries share rare keywords with this one but aren't in its refs. "
+                "If they connect, write the connection as its own entry with refs to each.")
+RELATED_DAYS = 14   # how recent, by when each was originally written
+RELATED_MIN = 0.6   # keyword link needed: one keyword on just one other entry, or several less rare
+RELATED_MAX = 3
+
+
+def _related(conn, policy: Policy, voice: str, entry_id: str) -> list[dict]:
+    cols = "e.*, s.last_reinforced_at AS s_last, s.half_life_days AS s_hl, d.dated AS dated"
+    base = f"SELECT {cols} FROM entries e LEFT JOIN salience s ON s.entry_id = e.id {DATES_JOIN} "
+    new = conn.execute(base + "WHERE e.id = ?", (entry_id,)).fetchone()
+    words = _keywords(new)
+    if not words:
+        return []
+    rarity = _rarity(conn, words)
+    reserved = tuple(policy.reserved_kinds)
+    cites = set(json.loads(new["refs"] or "[]"))
+    rows = conn.execute(
+        base + f"WHERE {LIVE.format(t='e')} AND e.kind NOT IN ({','.join('?' * len(reserved))}) "
+        f"AND e.id != ? AND e.subject != ? AND julianday({WHEN}) >= julianday(?) - ? "
+        f"AND EXISTS (SELECT 1 FROM json_each(e.keywords) k WHERE lower(k.value) IN "
+        f"({','.join('?' * len(words))})) LIMIT {NEAR_FETCH}",
+        (*reserved, entry_id, new["subject"], new["ts"], RELATED_DAYS, *words)).fetchall()
+    found = []
+    for r in rows:
+        if r["id"] in cites or entry_id in json.loads(r["refs"] or "[]") \
+                or not policy.check_read(voice, r["subject"]):
+            continue
+        shared = sorted(words & _keywords(r))
+        link = min(1.0, sum(rarity.get(w, 0.0) for w in shared))
+        if link >= RELATED_MIN:
+            found.append((link * _time_factor(new, r), r, shared))
+    found.sort(key=lambda x: (x[0], x[1]["seq"]), reverse=True)
+    return [{"id": short(r["id"]), "subject": r["subject"], "excerpt": r["excerpt"], "shared": shared,
+             "days_apart": _days_apart(new, r)} for _, r, shared in found[:RELATED_MAX]]
 
 
 def redact(conn, policy: Policy, key_id: str, target: str, reason: str) -> dict:
@@ -498,6 +543,42 @@ KEYWORD_PULL = 0.5      # a full keyword link pulls like a shared subject
 NEARBY_MAX = 3          # entries listed
 NEAR_PER_SEED = 50      # neighbours considered per seed, most salient first
 NEAR_FETCH = 500        # rows read per kind of link, all seeds together
+# Time strengthens a link, never makes one: linked entries written close together
+# pull harder, up to +50% on the same day, halving every 3 days apart.
+TIME_BOOST = 0.5
+TIME_HALF_DAYS = 3.0
+
+
+def _written(row) -> datetime:
+    """When an entry was originally written: its original date if imported, else its ts."""
+    return _parse_written(_dated(row), row["ts"][:19])
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_written(dated: str | None, ts: str) -> datetime:
+    if dated:
+        return datetime.strptime(dated, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+def _days_apart(a, b) -> int:
+    return abs(_written(a) - _written(b)).days
+
+
+def _time_factor(a, b) -> float:
+    days = abs((_written(a) - _written(b)).total_seconds()) / 86400
+    return 1 + TIME_BOOST * 2 ** (-days / TIME_HALF_DAYS)
+
+
+def _rarity(conn, words) -> dict[str, float]:
+    """Rarity of each keyword: 1 / log2(1 + live entries carrying it)."""
+    if not words:
+        return {}
+    words = tuple(words)
+    return {word: 1 / math.log2(1 + n) for word, n in conn.execute(
+        f"SELECT lower(k.value), COUNT(DISTINCT e.id) FROM entries e, json_each(e.keywords) k "
+        f"WHERE {LIVE.format(t='e')} AND lower(k.value) IN ({','.join('?' * len(words))}) "
+        f"GROUP BY lower(k.value)", words)}
 
 
 def _segments(subject: str) -> list[str]:
@@ -545,16 +626,8 @@ def _nearby(conn, policy: Policy, voice: str, hit_rows, cols: str, filters, now:
     def fetch(cond: str, args) -> list:
         return conn.execute(f"{base}({cond}) AND {live} LIMIT {NEAR_FETCH}", (*args, *live_args)).fetchall()
 
-    # Rarity of each seed keyword: 1 / log2(1 + live entries carrying it).
     seed_words = set().union(*(_keywords(r) for r, _ in seeds))
-    rarity = {}
-    if seed_words:
-        marks = ",".join("?" * len(seed_words))
-        for word, n in conn.execute(
-                f"SELECT lower(k.value), COUNT(DISTINCT e.id) FROM entries e, json_each(e.keywords) k "
-                f"WHERE {LIVE.format(t='e')} AND lower(k.value) IN ({marks}) GROUP BY lower(k.value)",
-                tuple(seed_words)):
-            rarity[word] = 1 / math.log2(1 + n)
+    rarity = _rarity(conn, seed_words)
 
     # Gather every candidate once, one query per kind of link for all seeds together,
     # so the cost doesn't grow with the number of seeds.
@@ -606,6 +679,8 @@ def _nearby(conn, policy: Policy, voice: str, hit_rows, cols: str, filters, now:
             if links:
                 considered += 1
                 pull, link = max(links, key=lambda pl: pl[0])
+                pull *= _time_factor(seed, r)
+                link = {**link, "days_apart": _days_apart(seed, r)}
                 pulls.setdefault(r["id"], []).append((pull, seed, link))
                 rows[r["id"]] = r
 

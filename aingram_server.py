@@ -188,7 +188,9 @@ def build_server(app: AIngram) -> MCPServer:
         query: plain words, matched against subject, excerpt, keywords and body. An entry needn't
                contain every word; more matching words, and matches in keywords or excerpt, rank higher.
                A query also returns nearby: up to 3 entries linked to the strongest hits by refs,
-               subject or shared keywords, even if they don't contain your words. Read one if it helps.
+               subject or shared keywords, even if they don't contain your words; links between
+               entries written close together count more. Read one if it helps, and if it connects
+               to a hit in a way not yet written down, write the connection with refs to both.
         Optional kind filter and limit (default 10). Returns excerpts with ids. Excerpts are clues;
         read an id for the full body before relying on it."""
         return run(ctx, lambda c, p, k, v: svc.recall(c, p, v, subject=subject, query=query,
@@ -218,13 +220,16 @@ def build_server(app: AIngram) -> MCPServer:
         steps, and why it mattered. Then compress the excerpt from it. A good excerpt tells
         future-you what the body holds and when to open it. It does not try to replace it.
         subject: path-like retrieval key, e.g. 'aingram/build'. kind: e.g. fact, breadcrumb,
-        correction, decision, shipped, gotcha. keywords: free-form list.
+        correction, decision, shipped, gotcha. keywords: free-form list; reuse the words you've
+          used before for the same people, places and threads, so related entries find each other.
         supersedes: id of the entry in the same subject this one corrects or replaces.
-        refs: ids this entry cites (citing an entry reinforces it).
+        refs: ids this entry cites (citing an entry reinforces it). If this connects to entries
+          you've seen, cite them: a connection you write down is one you'll find again.
         pinned: always in the brain's boot core (brain only).
         untrusted_ctx: where outside text in your context came from: one label ('web') or a list of
           up to 4 (['meadow', 'web']); stored sorted, as 'meadow,web'. Omit if there was none.
-        Returns the new id, seq and chain head."""
+        Returns the new id, seq and chain head, and sometimes related: recent entries elsewhere
+        sharing rare keywords with this one that it doesn't cite. If they connect, write that."""
         return run(ctx, lambda c, p, k, v: svc.write(
             c, p, k, subject=subject, kind=kind, excerpt=excerpt, keywords=keywords or [],
             body=body, supersedes=supersedes, refs=refs or [], pinned=pinned, untrusted_ctx=untrusted_ctx))
