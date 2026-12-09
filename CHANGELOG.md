@@ -3,7 +3,7 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
-## Unreleased
+## 2.3.0 (2026-12-09)
 
 - Nearer is richer: recall by query also returns `nearby`, up to 3 entries
   linked to the strongest hits by refs, by subject, or by shared keywords
