@@ -185,7 +185,8 @@ def build_server(app: AIngram) -> MCPServer:
         """Find entries. Give exactly one of:
         subject: a path like 'people/sister' returns that subject's current state
                  (redacted and superseded entries dropped), newest first; 'projects/**' includes everything below it.
-        query: plain words, full-text matched against subject, excerpt, keywords and body.
+        query: plain words, matched against subject, excerpt, keywords and body. An entry needn't
+               contain every word; more matching words, and matches in keywords or excerpt, rank higher.
         Optional kind filter and limit (default 10). Returns excerpts with ids. Excerpts are clues;
         read an id for the full body before relying on it."""
         return run(ctx, lambda c, p, k, v: svc.recall(c, p, v, subject=subject, query=query,

@@ -77,6 +77,11 @@ LIVE = ("{t}.redacted_at IS NULL AND NOT EXISTS "
 SCAN_PAGE = 200
 SCAN_MAX = 5000  # rows examined per recall, whatever the filters drop
 RANK_POOL = 100  # most relevant query matches re-ranked by salience
+# Field weights for query relevance, in entries_fts column order: keywords are
+# chosen to be found and the excerpt is the clue, so a word there counts more
+# than the same word in the subject or deep in a long body.
+FIELD_WEIGHTS = {"subject": 2.0, "excerpt": 3.0, "keywords": 4.0, "body": 1.0}
+BM25 = f"bm25(entries_fts, {', '.join(str(w) for w in FIELD_WEIGHTS.values())})"
 
 
 def _visible(conn, policy: Policy, voice: str, ref: str):
@@ -412,11 +417,13 @@ def read(conn, policy: Policy, voice: str, ref: str, now: datetime | None = None
 
 def _fts_query(query: str) -> str:
     """Treat the query as plain words: each becomes a quoted FTS5 term, so
-    operators and stray quotes in user text can never be parsed as syntax."""
+    operators and stray quotes in user text can never be parsed as syntax.
+    Terms are joined with OR: an entry matching most of the words is still found,
+    and BM25 ranks entries matching more (and rarer) words higher."""
     words = re.findall(r"\w+", query)
     if not words:
         raise ServiceError("query has no searchable words")
-    return " ".join('"' + w.replace('"', '""') + '"' for w in words[:32])
+    return " OR ".join('"' + w.replace('"', '""') + '"' for w in words[:32])
 
 
 def recall(conn, policy: Policy, voice: str, *, subject: str | None = None, query: str | None = None,
@@ -445,11 +452,11 @@ def recall(conn, policy: Policy, voice: str, *, subject: str | None = None, quer
         order = f"{WHEN} DESC, e.seq DESC"
         mode, pool = "subject", limit
     else:
-        sql = (f"SELECT {cols}, bm25(entries_fts) AS rank FROM entries_fts "
+        sql = (f"SELECT {cols}, {BM25} AS rank FROM entries_fts "
                f"JOIN entries e ON e.seq = entries_fts.rowid LEFT JOIN salience s ON s.entry_id = e.id {DATES_JOIN} "
                f"WHERE entries_fts MATCH ? AND {live}")
         args = (_fts_query(query),)
-        order = "bm25(entries_fts)"
+        order = BM25
         # Rank a pool of the most relevant readable matches by relevance x salience.
         mode, pool = "query", max(limit, RANK_POOL)
     args = (*args, *reserved)

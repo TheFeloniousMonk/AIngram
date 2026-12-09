@@ -71,6 +71,28 @@ class Decay(Views):
         self.assertTrue(hits[1]["faded"])  # faded entries sink, but are still found
         self.assertNotIn("faded", hits[0])
 
+    def fillers(self, n=6):
+        for i in range(n):  # unrelated entries, so word rarity means something
+            self.write(subject=f"filler/{i}", excerpt=f"unrelated note {i}", body="nothing to see")
+
+    def test_recall_query_finds_partial_matches(self):
+        self.fillers()
+        most = self.write(excerpt="cairn boot budget tuning", body="the tail was trimmed")
+        every = self.write(excerpt="cairn boot budget tuning", body="the tail was trimmed for lisbon")
+        hits = svc.recall(self.conn, self.policy, "brain", query="cairn boot budget lisbon", now=NOW)["hits"]
+        # Missing one word no longer drops an entry; matching every word still ranks first.
+        self.assertEqual([h["id"] for h in hits], [every[:12], most[:12]])
+
+    def test_recall_query_weighs_keywords_above_body(self):
+        self.fillers()
+        # Without weights the short body would win: one word, all of it a match.
+        in_body = self.write(subject="a", excerpt="a trip", keywords=["travel", "spring", "flights", "hotel"],
+                             body="lisbon")
+        in_keywords = self.write(subject="b", excerpt="a trip", keywords=["travel", "spring", "flights", "lisbon"],
+                                 body="we flew there in may and stayed a week")
+        hits = svc.recall(self.conn, self.policy, "brain", query="lisbon", now=NOW)["hits"]
+        self.assertEqual([h["id"] for h in hits], [in_keywords[:12], in_body[:12]])
+
     def test_subject_fold_keeps_faded_entries(self):
         old = self.write(subject="people/ada", excerpt="moved to Lisbon", when=NOW - 900 * DAY)
         hits = svc.recall(self.conn, self.policy, "brain", subject="people/ada", now=NOW)["hits"]

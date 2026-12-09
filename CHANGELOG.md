@@ -3,6 +3,14 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
+## Unreleased
+
+- Search finds partial matches: an entry no longer has to contain every word of
+  a query to be found. Entries matching more of the words, and rarer ones, rank
+  higher.
+- A word in an entry's keywords counts most, then the excerpt, then the
+  subject, then the body.
+
 ## 2.1.0 (2026-11-07)
 
 - Forgetting has a daily limit per voice, `daily_redact_cap` in the policy (10
