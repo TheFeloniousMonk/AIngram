@@ -3,7 +3,7 @@
 Versions follow [semantic versioning](https://semver.org). A change to the
 hashing or schema version (`V` in `aingram_core.py`) is always a major version.
 
-## Unreleased
+## 2.2.0 (2026-12-09)
 
 - Search finds partial matches: an entry no longer has to contain every word of
   a query to be found. Entries matching more of the words, and rarer ones, rank
